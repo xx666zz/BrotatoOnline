@@ -428,10 +428,11 @@ func _apply_battle_entity(state: Dictionary, server_time_msec: int, now: int, fr
 	if not _is_valid_node(node):
 		_request_unknown_entity_resync(net_id, category, "spawn_failed")
 		return false
-	var released = state.has("loot_release") and (node is Looter or node is EvilMob)
+	var is_loot_enemy = node is Looter or node is EvilMob
+	var released = state.has("loot_release") and is_loot_enemy
 	if state.has("gobbler") or state.has("loot_handoff") or _loot_enemy_rx_msec.has(net_id):
 		_loot_enemy_rx_msec[net_id] = now
-	if not was_known and (node is Looter or node is EvilMob):
+	if not was_known and is_loot_enemy:
 		_pending_entity_resync_requests_by_net_id.erase(net_id)
 	if state.has("gobbler") and node is EvilMob and (not released or not was_known):
 		node.bo_apply_gobbler_state(state.gobbler)
@@ -439,7 +440,13 @@ func _apply_battle_entity(state: Dictionary, server_time_msec: int, now: int, fr
 		return true
 	var pos = _dict_to_vec2(state.get("pos", {}))
 	if not released or not was_known:
-		_apply_host_entity_state(node, state, not was_known)
+		var entity_state = state
+		if was_known and is_loot_enemy and (state.has("health") or state.has("max_health")):
+			# A retried birth can carry old health after the client has dealt damage.
+			entity_state = state.duplicate()
+			entity_state.erase("health")
+			entity_state.erase("max_health")
+		_apply_host_entity_state(node, entity_state)
 	if not was_known or not _node_has_valid_position(node):
 		_set_node_global_pos(node, pos)
 	if released:
@@ -1552,7 +1559,8 @@ func _configure_display_only_entity(node: Node) -> void:
 	_disable_collision_tree(node)
 
 
-func _apply_host_entity_state(node: Node, state: Dictionary, new_entity: bool) -> void:
+# Hextech overrides this two-argument hook.
+func _apply_host_entity_state(node: Node, state: Dictionary) -> void:
 	if not _is_valid_node(node):
 		return
 	var current_stats = node.get("current_stats")
@@ -1566,11 +1574,10 @@ func _apply_host_entity_state(node: Node, state: Dictionary, new_entity: bool) -
 	# Apply max first, then current. Cursed enemies are born with boosted max/current
 	# health on the Host; regular birth-only enemies must receive that initial
 	# health too, not just bosses.
-	var sync_health = new_entity or not (node is Looter or node is EvilMob)
-	if sync_health and max_stats != null and max_health >= 0:
+	if max_stats != null and max_health >= 0:
 		max_stats.health = max_health
 	if current_stats != null:
-		if sync_health and health >= 0:
+		if health >= 0:
 			current_stats.health = health
 			if node is EvilMob and node.evolution > 0:
 				node.on_health_updated(node, health, max_stats.health)

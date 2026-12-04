@@ -414,7 +414,7 @@ func _build_dynamic_entity_state_from_net_id(entity: Node, net_id: String, categ
 	var player_index = _safe_int_from_object(entity, "player_index", -1)
 	var spawn_data = _find_runtime_spawn_data_for_entity(entity, category, scene_path, player_index)
 	var data_path = _get_valid_spawn_data_path(spawn_data, scene_path, category + ":entity:" + str(entity.name))
-	var spawn_data_state = _build_spawn_data_sync_state(spawn_data)
+	var spawn_data_state = _build_spawn_data_sync_state(spawn_data, player_index)
 	var pos = _vec_to_dict(_get_global_pos(entity))
 	_touch_dynamic_entity_tracking(entity, net_id, category, false)
 	_last_entity_pos_by_net_id[net_id] = pos
@@ -509,6 +509,8 @@ func _find_runtime_spawn_data_for_entity(entity: Node, category: String, scene_p
 	if category != "structure" and category != "pet":
 		return null
 
+	if entity is HungryHungryDinosaur and entity.get("_effect") is HungryHungryDinosaurEffect:
+		return entity.get("_effect")
 	var direct_data = entity.get("data")
 	if _is_runtime_spawn_data_scene_safe(direct_data, scene_path):
 		var direct_path = _get_valid_spawn_data_path(direct_data, scene_path, category + ":entity:" + str(entity.name))
@@ -519,6 +521,12 @@ func _find_runtime_spawn_data_for_entity(entity: Node, category: String, scene_p
 		return null
 
 	if category == "structure":
+		if entity is BuilderTurret:
+			# The four upgrades share one scene. Keep the effect this turret actually uses.
+			var key = entity._damage_tracking_key_hash
+			var effects = RunData.get_player_effect(Keys.structures_hash, player_index)
+			var effect = _find_builder_turret_effect(effects, key, scene_path)
+			return effect if effect != null else _get_base_builder_turret_effect(key, scene_path)
 		return _find_spawn_data_in_player_effects(player_index, Keys.structures_hash, scene_path)
 
 	if category == "pet":
@@ -578,7 +586,7 @@ func _is_spawn_data_cursed(data) -> bool:
 	return data.get("is_cursed") != null and bool(data.get("is_cursed"))
 
 
-func _build_spawn_data_sync_state(data) -> Dictionary:
+func _build_spawn_data_sync_state(data, player_index: int = -1) -> Dictionary:
 	if data == null or not (data is Resource):
 		return {}
 	var result = {
@@ -590,7 +598,10 @@ func _build_spawn_data_sync_state(data) -> Dictionary:
 		result["is_cursed"] = bool(data.get("is_cursed"))
 	if data.get("curse_factor") != null:
 		result["curse_factor"] = float(data.get("curse_factor"))
-	if (bool(result.get("is_cursed", false)) or (data is WeaponData)) and data.has_method("serialize"):
+	var dinosaur = data is HungryHungryDinosaurEffect and "fruits_eaten" in data
+	if dinosaur:
+		result["dino_slot"] = Protocol.get_dinosaur_effects(player_index, bool(data.get("added_by_mutation"))).find(data)
+	if (dinosaur or bool(result.get("is_cursed", false)) or data is WeaponData) and data.has_method("serialize"):
 		var serialized = data.serialize()
 		if typeof(serialized) == TYPE_DICTIONARY and not serialized.empty():
 			result["serialized_data"] = serialized
@@ -605,8 +616,29 @@ func _get_spawn_data_scene_path(data) -> String:
 	return str(scene.resource_path)
 
 
+func _find_builder_turret_effect(effects, tracking_key_hash: int, scene_path: String) -> Resource:
+	if typeof(effects) != TYPE_ARRAY:
+		return null
+	for effect in effects:
+		if effect is BuilderTurretEffect and Keys.generate_hash(effect.tracking_key) == tracking_key_hash:
+			if _get_spawn_data_scene_path(effect) == scene_path:
+				return effect
+	return null
+
+
+func _get_base_builder_turret_effect(tracking_key_hash: int, scene_path: String) -> Resource:
+	var item = ItemService.get_element(ItemService.items, tracking_key_hash)
+	return _find_builder_turret_effect(item.effects, tracking_key_hash, scene_path) if item != null else null
+
+
 func _get_valid_spawn_data_path(data, scene_path: String, context: String) -> String:
 	var data_path = _get_resource_path(data)
+	if data_path == "" and data is HungryHungryDinosaurEffect and _get_spawn_data_scene_path(data) == Protocol.HUNGRY_DINOSAUR_SCENE:
+		data_path = Protocol.HUNGRY_DINOSAUR_EFFECT
+	if data_path == "" and data is BuilderTurretEffect:
+		# Deserializing a run keeps the tracking key but loses the resource path.
+		var original = _get_base_builder_turret_effect(Keys.generate_hash(data.tracking_key), _get_spawn_data_scene_path(data))
+		data_path = _get_resource_path(original)
 	if data_path == "":
 		return ""
 	var data_scene_path = _get_spawn_data_scene_path(data)
@@ -637,6 +669,10 @@ func _build_dynamic_entity_motion_state(entity: Node, net_id: String, category: 
 	}
 	if category == "boss" and entity.get("_move_locked") != null:
 		result["move_locked"] = bool(entity.get("_move_locked"))
+	if entity is HungryHungryDinosaur:
+		var effect = entity.get("_effect")
+		if effect is HungryHungryDinosaurEffect and "fruits_eaten" in effect:
+			result["fruits_eaten"] = int(effect.fruits_eaten)
 	return result
 
 
@@ -827,7 +863,7 @@ func _build_birth_state(birth: Node, registry: Node, now_msec: int) -> Dictionar
 	var spawn_net_id = str(spawn_net_ids[0])
 	var spawn_data = request.data
 	var data_path = _get_valid_spawn_data_path(spawn_data, scene_path, "birth:" + spawn_category + ":" + net_id)
-	var spawn_data_state = _build_spawn_data_sync_state(spawn_data)
+	var spawn_data_state = _build_spawn_data_sync_state(spawn_data, request.player_index)
 
 	var result = {
 		"net_id": net_id,
@@ -1446,12 +1482,8 @@ func apply_entity_kill_claim(from_steam_id: String, message: Dictionary) -> void
 	if player_index < 0:
 		player_index = _get_player_index_for_steam_id(from_steam_id)
 	# A remotely confirmed killing blow bypasses the local shovel hit callback.
-	var dig_chance = float(message.get("crate_dig_chance", 0.0))
-	if dig_chance > 0 and "crate_dig_chance" in target and player_index >= 0 and player_index < RunData.get_player_count() and player_index == _get_player_index_for_steam_id(from_steam_id):
-		for weapon in RunData.get_player_weapons(player_index):
-			for effect in weapon.effects:
-				if effect is CrateDigChanceEffect:
-					target.crate_dig_chance = max(target.crate_dig_chance, min(dig_chance, effect.get_dig_chance()))
+	if message.has("crate_dig_chance") and player_index == _get_player_index_for_steam_id(from_steam_id):
+		_apply_reported_shovel(target, player_index, message)
 	var pos = _dict_to_vec2(message.get("pos", _last_entity_pos_by_net_id.get(net_id, _vec_to_dict(_get_global_pos(target)))))
 	var damage = 1
 	var current_stats = target.get("current_stats")
@@ -1467,6 +1499,36 @@ func apply_entity_kill_claim(from_steam_id: String, message: Dictionary) -> void
 		target.die(_make_remote_kill_die_args(player_index, damage))
 	else:
 		target.queue_free()
+
+
+func _apply_reported_shovel(target: Node, player_index: int, message: Dictionary) -> void:
+	var reported = float(message.get("crate_dig_chance", 0.0))
+	var locator = _get_runtime_locator()
+	if reported <= 0 or not "crate_dig_chance" in target or locator == null:
+		return
+	var players = locator.get_players()
+	if player_index < 0 or player_index >= players.size() or not is_instance_valid(players[player_index]):
+		return
+	var pos = int(message.get("crate_dig_weapon_pos", -1))
+	var chance = 0.0
+	var matches = 0
+	var source = null
+	for weapon in players[player_index].current_weapons:
+		if not is_instance_valid(weapon) or (pos >= 0 and weapon.weapon_pos != pos):
+			continue
+		var weapon_chance = 0.0
+		for effect in weapon.effects:
+			if effect is CrateDigChanceEffect:
+				weapon_chance = max(weapon_chance, effect.get_dig_chance())
+		if weapon_chance > 0:
+			matches += 1
+			source = weapon
+			chance = max(chance, min(reported, weapon_chance))
+	if chance > 0 and chance >= target.crate_dig_chance:
+		target.crate_dig_chance = chance
+		if "crate_dig_weapon" in target:
+			# Older senders omit the slot. Credit a weapon only when it is unambiguous.
+			target.crate_dig_weapon = source if matches == 1 else null
 
 
 func apply_boss_damage_report(from_steam_id: String, message: Dictionary) -> void:

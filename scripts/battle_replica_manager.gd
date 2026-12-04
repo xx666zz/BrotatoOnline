@@ -1149,9 +1149,7 @@ func _get_or_create_host_entity(net_id: String, state: Dictionary) -> Node:
 	if _is_local_combat_category(category):
 		var spawn_scene_path = scene_path
 		var data_path = str(state.get("data_path", ""))
-		var spawn_data_state = state.get("spawn_data", {})
-		if typeof(spawn_data_state) != TYPE_DICTIONARY:
-			spawn_data_state = {}
+		var spawn_data_state = _get_spawn_data_for_player(state)
 		if data_path == "" and spawn_data_state.has("resource_path"):
 			data_path = str(spawn_data_state.get("resource_path", ""))
 		if category == "structure" and data_path == "":
@@ -1176,17 +1174,16 @@ func _get_or_create_host_entity(net_id: String, state: Dictionary) -> Node:
 			else:
 				data_path = ""
 				data_res = null
-		if category == "pet" and data_res == null and spawn_player_index >= 0 and spawn_player_index < RunData.get_player_count():
-			# DLC eggs share a scene across stages. Only use an unambiguous owner effect.
-			var pets = RunData.get_player_effect(Keys.stat_pets_hash, spawn_player_index)
-			if typeof(pets) == TYPE_ARRAY:
-				for effect in pets:
-					if effect is PetEffect and _get_spawn_data_scene_path(effect) == scene_path:
-						if data_res != null and data_res != effect:
-							data_res = null
-							break
-						data_res = effect
-		if data_res != null and typeof(spawn_data_state) == TYPE_DICTIONARY and not spawn_data_state.empty():
+		if data_res == null and category in ["structure", "pet"]:
+			# Old hosts may omit the builder effect path. Only trust an explicit owner for structures.
+			var owner = int(state.get("player_index", -1)) if category == "structure" else spawn_player_index
+			data_res = _find_owner_spawn_effect(category, scene_path, owner)
+			if data_res == null and category == "pet" and scene_path == Protocol.HUNGRY_DINOSAUR_SCENE:
+				# A legacy host cannot identify either copy. Give each entity its own fallback.
+				var template = _load_resource_from_path(Protocol.HUNGRY_DINOSAUR_EFFECT)
+				if template != null:
+					data_res = template.duplicate()
+		if data_res != null and not spawn_data_state.empty():
 			data_res = _duplicate_with_host_value_if_needed(data_res, spawn_data_state)
 		# Structures and pets must receive their original effect resource; otherwise
 		# vanilla set_data()/update_data() can crash or leave the entity inert.
@@ -1199,8 +1196,8 @@ func _get_or_create_host_entity(net_id: String, state: Dictionary) -> Node:
 				return null
 		spawn_scene_path = _get_spawnable_combat_scene_path(scene_path, category)
 		node = _spawn_local_combat_entity(spawn_scene_path, entity_type, pos, spawn_player_index, data_res, state)
-		if _is_valid_node(node) and category == "pet" and data_path != "" and not spawn_data_state.empty():
-			# spawn_entity has already passed this exact effect to Pet.update_data().
+		if _is_valid_node(node) and (category == "pet" or node is BuilderTurret) and data_path != "" and not spawn_data_state.empty():
+			# The spawner already applied this effect, including the builder's weapon setup.
 			node.set_meta("brotato_online_spawn_data_signature", data_path + ":" + to_json(spawn_data_state))
 		if _is_valid_node(node) and spawn_scene_path != scene_path:
 			node.set_meta("brotato_online_scene_fallback", true)
@@ -1273,6 +1270,28 @@ func _get_missing_combat_scene_fallback(category: String) -> String:
 		"pet":
 			return "res://entities/units/pet/pet.tscn"
 	return ""
+
+
+func _find_owner_spawn_effect(category: String, scene_path: String, player_index: int) -> Resource:
+	if player_index < 0 or player_index >= RunData.get_player_count():
+		return null
+	var effect_key = Keys.structures_hash if category == "structure" else Keys.stat_pets_hash
+	var effects = RunData.get_player_effect(effect_key, player_index)
+	if typeof(effects) != TYPE_ARRAY:
+		return null
+	var match_effect = null
+	for effect in effects:
+		if category == "structure" and not (effect is BuilderTurretEffect):
+			continue
+		if category == "pet" and not (effect is PetEffect):
+			continue
+		if _get_spawn_data_scene_path(effect) != scene_path:
+			continue
+		# Builder tiers and DLC egg stages share scenes; don't guess between two effects.
+		if match_effect != null and match_effect != effect:
+			return null
+		match_effect = effect
+	return match_effect
 
 
 func _infer_structure_data_path(scene_path: String, stats_path: String = "") -> String:
@@ -1583,12 +1602,22 @@ func _apply_host_entity_state(node: Node, state: Dictionary) -> void:
 				node.on_health_updated(node, health, max_stats.health)
 		if damage >= 0:
 			current_stats.damage = damage
-			_apply_entity_runtime_damage(node, damage)
+			# A dinosaur's bite uses its weapon stats and its own meals, not the unit's contact damage.
+			if not (node is HungryHungryDinosaur):
+				_apply_entity_runtime_damage(node, damage)
 		if speed >= 0:
 			current_stats.speed = speed
 		if armor >= 0:
 			current_stats.armor = armor
 	_apply_host_spawn_data_state_to_existing_entity(node, state)
+	if node is HungryHungryDinosaur and state.has("fruits_eaten"):
+		var effect = node.get("_effect")
+		var meals = max(0, int(state.fruits_eaten))
+		if effect is HungryHungryDinosaurEffect and "fruits_eaten" in effect and (effect.fruits_eaten != meals or node.get_meta("bo_dino_meals", -1) != meals):
+			effect.fruits_eaten = meals
+			node.set_meta("bo_dino_meals", meals)
+			node._refresh_hitbox_damage()
+			node._update_size()
 	_apply_online_drop_result_to_entity(node, state)
 	_apply_status_flags_to_entity(node, state)
 	# Old Hosts omit this optional field; do not overwrite the local value then.
@@ -1611,8 +1640,8 @@ func _apply_host_spawn_data_state_to_existing_entity(node: Node, state: Dictiona
 	var category = str(state.get("category", ""))
 	if category != "structure" and category != "pet":
 		return
-	var spawn_data_state = state.get("spawn_data", {})
-	if typeof(spawn_data_state) != TYPE_DICTIONARY or spawn_data_state.empty():
+	var spawn_data_state = _get_spawn_data_for_player(state)
+	if spawn_data_state.empty():
 		return
 	var scene_path = str(state.get("scene_path", ""))
 	var data_path = str(state.get("data_path", ""))
@@ -1631,7 +1660,11 @@ func _apply_host_spawn_data_state_to_existing_entity(node: Node, state: Dictiona
 	if (category == "structure" or category == "pet") and _is_spawn_data_scene_mismatch(data_res, scene_path):
 		return
 	var signature = data_path + ":" + to_json(spawn_data_state)
-	if node.has_meta("brotato_online_spawn_data_signature") and str(node.get_meta("brotato_online_spawn_data_signature")) == signature:
+	var owner_effect = _get_dinosaur_owner_effect(data_res, spawn_data_state, int(state.get("player_index", -1)))
+	if owner_effect != null and node is HungryHungryDinosaur and node.get("_effect") == owner_effect:
+		# Motion carries absolute meals. A repeated birth must not reset growth or attack cooldown.
+		return
+	if owner_effect == null and node.has_meta("brotato_online_spawn_data_signature") and str(node.get_meta("brotato_online_spawn_data_signature")) == signature:
 		return
 	data_res = _duplicate_with_host_value_if_needed(data_res, spawn_data_state)
 	if data_res == null:
@@ -2106,7 +2139,12 @@ func _send_entity_kill_claim(net_id: String, category: String, entity: Node = nu
 		"client_time_msec": OS.get_ticks_msec()
 	}
 	if is_instance_valid(entity) and "crate_dig_chance" in entity and entity.crate_dig_chance > 0:
-		msg["crate_dig_chance"] = entity.crate_dig_chance
+		var shovel = entity.get("crate_dig_weapon")
+		if not is_instance_valid(shovel):
+			msg["crate_dig_chance"] = entity.crate_dig_chance
+		elif is_instance_valid(shovel.get("_parent")) and shovel._parent.player_index == msg.player_index:
+			msg["crate_dig_chance"] = entity.crate_dig_chance
+			msg["crate_dig_weapon_pos"] = shovel.weapon_pos
 	steam.send_battle_message_to_host(msg, true)
 
 
@@ -3210,6 +3248,28 @@ func _resolve_item_parent_data(state: Dictionary):
 	return _duplicate_with_host_value_if_needed(item_data, state)
 
 
+func _get_spawn_data_for_player(entity_state: Dictionary) -> Dictionary:
+	var spawn_data = entity_state.get("spawn_data", {})
+	if typeof(spawn_data) != TYPE_DICTIONARY:
+		return {}
+	if spawn_data.has("dino_slot"):
+		# Resolve the owner's actual pet effect locally without changing the wire state.
+		spawn_data = spawn_data.duplicate()
+		spawn_data["player_index"] = int(entity_state.get("player_index", -1))
+	return spawn_data
+
+
+func _get_dinosaur_owner_effect(data, state: Dictionary, player_index: int) -> Resource:
+	if not (data is HungryHungryDinosaurEffect) or not state.has("dino_slot"):
+		return null
+	var slot = int(state.dino_slot)
+	var serialized = state.get("serialized_data", {})
+	if typeof(serialized) != TYPE_DICTIONARY:
+		return null
+	var effects = Protocol.get_dinosaur_effects(player_index, bool(serialized.get("added_by_mutation", false)))
+	return effects[slot] if slot >= 0 and slot < effects.size() else null
+
+
 func _duplicate_with_host_value_if_needed(data, state: Dictionary):
 	if data == null:
 		return null
@@ -3218,7 +3278,8 @@ func _duplicate_with_host_value_if_needed(data, state: Dictionary):
 	var needs_copy = has_serialized_data or state.has("value") or state.has("is_cursed") or state.has("curse_factor")
 	if not needs_copy:
 		return data
-	var copy = data.duplicate()
+	var owner_effect = _get_dinosaur_owner_effect(data, state, int(state.get("player_index", -1)))
+	var copy = owner_effect if owner_effect != null else data.duplicate()
 	if has_serialized_data and copy.has_method("deserialize_and_merge"):
 		copy.deserialize_and_merge(serialized_data)
 	else:

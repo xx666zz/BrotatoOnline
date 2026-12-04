@@ -1443,7 +1443,6 @@ func _deferred_broadcast_host_shop_item_lock_toggled(button_pressed: bool, shop_
 	var state_after = _build_shop_action_delta_state(player_index, "shop_lock", msg, true)
 	if not state_after.empty():
 		msg["host_state_after"] = state_after
-		msg["state_after"] = state_after
 	_queue_local_run_page_action(msg)
 
 
@@ -1527,7 +1526,7 @@ func _deferred_broadcast_host_local_shop_state(player_index: int, source_action_
 		_mark_host_shop_run_data_dirty(player_index)
 		var variant_state = _build_shop_player_state(player_index, shop, false, false)
 		_append_forced_shop_run_data_repair_to_delta_state(variant_state, player_index, "host_variant_buy")
-		var event = {"msg_type": "run_page_action_sync", "action_type": "shop_buy", "screen": "shop", "player_index": player_index, "host_applied": true, "steal": reason == "host_steal", "host_state_after": variant_state, "state_after": variant_state}
+		var event = {"msg_type": "run_page_action_sync", "action_type": "shop_buy", "screen": "shop", "player_index": player_index, "host_applied": true, "steal": reason == "host_steal", "host_state_after": variant_state}
 		if reason == "host_steal":
 			event["steal_extra_enemies_next_wave"] = _get_shop_steal_extra_enemies_next_wave(player_index)
 		_queue_local_run_page_action(event)
@@ -1562,9 +1561,7 @@ func _deferred_broadcast_host_local_shop_state(player_index: int, source_action_
 			"steal": reason == "host_steal",
 			"shop_buy_event": true,
 			"host_applied": true,
-			"shop_items_after_purchase": shop_items_after_purchase,
-			"host_state_after": purchase_display_state,
-			"state_after": purchase_display_state
+			"host_state_after": purchase_display_state
 		}
 		if reason == "host_steal":
 			buy_event["steal_extra_enemies_next_wave"] = _get_shop_steal_extra_enemies_next_wave(player_index)
@@ -1593,7 +1590,6 @@ func _deferred_broadcast_host_local_shop_state(player_index: int, source_action_
 		"screen": "shop",
 		"player_index": player_index,
 		"host_state_after": state_after,
-		"state_after": state_after,
 		"source_action_type": source_action_type,
 		"item_log": item_log
 	})
@@ -2273,7 +2269,6 @@ func _apply_host_local_shop_action(message: Dictionary, label: String = "") -> v
 	broadcast["screen"] = "shop"
 	broadcast["origin_steam_id"] = _get_self_steam_id()
 	broadcast["host_state_after"] = state_after
-	broadcast["state_after"] = state_after
 	_queue_local_run_page_action(broadcast)
 
 
@@ -2903,16 +2898,22 @@ func _build_shop_action_delta_state_base(player_index: int, action_type: String,
 func _build_shop_items_resync_state(player_index: int) -> Dictionary:
 	if _should_use_endless_incremental_items_only_shop_sync():
 		return {}
-	var run_data_sync = _build_shop_run_data_sync_state(player_index, true, SHOP_HELD_ITEMS_SYNC_COMPACT)
-	var run_data_state = run_data_sync.get("run_data", {})
+	if player_index < 0 or player_index >= RunData.get_player_count() or player_index >= RunData.players_data.size() or RunData.players_data[player_index] == null:
+		return {}
+	# This baseline is private. Keep the normal broadcast dirty flags and sent keys intact.
+	var serialized = _serialize_player_run_data_for_shop_sync(player_index, SHOP_HELD_ITEMS_SYNC_COMPACT)
+	var run_data_state = _compact_player_run_data_for_shop_sync(player_index, serialized, SHOP_HELD_ITEMS_SYNC_COMPACT)
+	if run_data_state.empty():
+		return {}
 	return {
 		"mode": "shop",
 		"player_index": player_index,
 		"run_data_only": true,
 		"held_items_resync": true,
 		"held_items_hash": str(run_data_state.get("held_items_hash", "0")) if typeof(run_data_state) == TYPE_DICTIONARY else "0",
-		"run_data_key": str(run_data_sync.get("run_data_key", "")) + ":items_resync",
-		"run_data_full": bool(run_data_sync.get("run_data_full", false)),
+		"run_data_key": _build_shop_run_data_sync_key(player_index) + ":items_resync",
+		"run_data_full": true,
+		"force_run_data_repair": true,
 		"run_data": run_data_state,
 		"gear_key": _build_shop_gear_state_key(player_index)
 	}
@@ -3395,7 +3396,7 @@ func _build_shop_gear_state_key(player_index: int) -> String:
 		"id_only": true,
 		"weapons": _build_id_only_live_inventory_key(RunData.get_player_weapons(player_index), false),
 		"items": _build_id_only_live_inventory_key(RunData.get_player_items(player_index), true)
-	})
+	}).sha256_text()
 
 
 func _build_inventory_data_key(items: Array) -> Array:
@@ -4957,13 +4958,13 @@ func _build_shop_run_data_sync_key(player_index: int) -> String:
 			"items_incremental_only": true,
 			"weapons": _build_id_only_live_inventory_key(RunData.get_player_weapons(player_index), false),
 			"scalar": _build_player_scalar_runtime_key_for_incremental_items(player_index)
-		})
+		}).sha256_text()
 	return to_json({
 		"compact_run_data": true,
 		"weapons": _build_id_only_live_inventory_key(RunData.get_player_weapons(player_index), false),
 		"items": _build_id_only_live_inventory_key(RunData.get_player_items(player_index), true),
 		"effects": _build_player_effects_runtime_key(player_index)
-	})
+	}).sha256_text()
 
 
 func _build_player_scalar_runtime_key_for_incremental_items(player_index: int) -> String:
@@ -8358,7 +8359,7 @@ func build_host_character_setup_state(client_steam_id: String, host_steam_id: St
 		"player_count": int(RunData.get_player_count()),
 		"players": players,
 		"selection_state": selection_state,
-		"run_config": _build_run_config_for_scene_sync(),
+		"run_config": _build_run_config_for_scene_sync(true, SHOP_HELD_ITEMS_SYNC_COMPACT, false),
 		"character_catalog": _build_host_catalog_for_screen(SCREEN_CHARACTER_SELECTION)
 	}
 
@@ -8379,7 +8380,7 @@ func build_host_weapon_setup_state(client_steam_id: String, host_steam_id: Strin
 		"player_count": int(RunData.get_player_count()),
 		"players": players,
 		"selection_state": selection_state,
-		"run_config": _build_run_config_for_scene_sync(),
+		"run_config": _build_run_config_for_scene_sync(true, SHOP_HELD_ITEMS_SYNC_COMPACT, false),
 		"weapon_catalog": _build_host_catalog_for_screen(SCREEN_WEAPON_SELECTION)
 	}
 
@@ -8414,13 +8415,23 @@ func receive_host_character_setup_from_host(state: Dictionary, self_steam_id: St
 
 
 func receive_host_weapon_setup_from_host(state: Dictionary, self_steam_id: String = "", host_steam_id: String = "") -> void:
+	var config = _get_dict_or_empty(state.get("run_config", {}))
+	if config.empty():
+		return
+
 	_local_client_steam_id = self_steam_id
 	_last_menu_scene_state_from_host = state
 	var catalog = _get_dict_or_empty(state.get("weapon_catalog", {}))
-
 	_store_host_catalog(SCREEN_WEAPON_SELECTION, catalog)
 	_apply_host_slot_layout_from_phase_state(state, self_steam_id, host_steam_id)
-	_apply_host_setup_run_config_once(_get_dict_or_empty(state.get("run_config", {})), SCREEN_WEAPON_SELECTION)
+	_apply_host_setup_run_config_once(config, SCREEN_WEAPON_SELECTION)
+	# Vanilla reads every character from _ready, including slots owned by other peers.
+	var player_count = int(state.get("player_count", config.get("player_count", 0)))
+	if player_count <= 0 or RunData.get_player_count() != player_count or RunData.players_data.size() != player_count:
+		return
+	for player_data in RunData.players_data:
+		if player_data == null or player_data.current_character == null:
+			return
 	_change_to_host_phase_scene(state, SCREEN_WEAPON_SELECTION)
 
 	var selection_state = _get_dict_or_empty(state.get("selection_state", {}))
@@ -8862,7 +8873,9 @@ func _build_run_config_for_scene_sync(include_player_run_data: bool = true, held
 			"run_data": serialized_run_data
 		})
 
-	return {
+	# The difficulty start handshake runs before vanilla copies the host selection into RunData.
+	var in_selection = _is_selection_like_screen_fast(get_current_menu_screen())
+	var config = {
 		"play_mode": int(RunData.play_mode),
 		"is_coop_run": bool(RunData.is_coop_run),
 		"is_endless_run": bool(RunData.is_endless_run),
@@ -8876,8 +8889,8 @@ func _build_run_config_for_scene_sync(include_player_run_data: bool = true, held
 		"full_item_list_for_scene_sync": bool(force_full_held_items),
 		"zone_selected": int(ProgressData.settings.zone_selected),
 		"zone_is_random": bool(ProgressData.settings.zone_is_random),
-		"enabled_dlcs": RunData.enabled_dlcs.duplicate(),
-		"active_update_data_ids": RunData.active_update_data_ids.duplicate(),
+		"enabled_dlcs": (ProgressData.available_dlc_ids if in_selection else RunData.enabled_dlcs).duplicate(),
+		"active_update_data_ids": (ProgressData.active_update_data if in_selection else RunData.active_update_data_ids).duplicate(),
 		# Host-authoritative future-wave schedule. This is required for D6+
 		# nightmare warning icons/fog/bullet-hell waves and for elite/horde
 		# warnings. Clients must not regenerate these RNG tables locally.
@@ -8890,6 +8903,10 @@ func _build_run_config_for_scene_sync(include_player_run_data: bool = true, held
 		"events_bullet_hell": RunData.events_bullet_hell.duplicate(true),
 		"players": players
 	}
+	var dlc_stats = (ProgressData if in_selection else RunData).get("active_dlc_stats")
+	if typeof(dlc_stats) == TYPE_ARRAY:
+		config["active_dlc_stats"] = dlc_stats.duplicate()
+	return config
 
 
 func _apply_run_config_before_client_scene_change(config: Dictionary, target_screen: String) -> void:
@@ -11810,6 +11827,18 @@ func _apply_host_content_configuration(config: Dictionary) -> void:
 	RunData.enabled_dlcs = enabled.duplicate()
 	RunData.active_update_data_ids = updates.duplicate()
 	ProgressData.apply_run_update_data(RunData.active_update_data_ids)
+	if ProgressData.has_method("apply_run_dlc_stats") and (config.has("active_dlc_stats") or config.has("active_update_data_ids")):
+		# Older hosts only advertised the item sets. Use the game's legacy-save default.
+		var supported = ProgressData.call("get_dlc_stats_for_update_data", updates, false)
+		var requested = config.get("active_dlc_stats", supported)
+		if typeof(requested) == TYPE_ARRAY:
+			var selected = []
+			for stat in supported:
+				if requested.has(stat):
+					selected.append(stat)
+			changed = changed or ProgressData.get("active_dlc_stats") != selected
+			RunData.set("active_dlc_stats", selected.duplicate())
+			ProgressData.call("apply_run_dlc_stats", selected)
 	_host_content_override_active = true
 	if changed:
 		ItemService.init_unlocked_pool()
@@ -11823,6 +11852,8 @@ func _restore_local_content_configuration() -> void:
 	# Rebuild from local preferences; never persist the Host's content selection.
 	ProgressData.refresh_active_update_data()
 	RunData.active_update_data_ids = ProgressData.active_update_data.duplicate()
+	if ProgressData.has_method("apply_run_dlc_stats"):
+		RunData.set("active_dlc_stats", ProgressData.get("active_dlc_stats").duplicate())
 	RunData.enabled_dlcs = ProgressData.available_dlc_ids.duplicate()
 	ItemService.init_unlocked_pool()
 

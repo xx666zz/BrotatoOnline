@@ -33,6 +33,8 @@ func _brotato_online_get_current_drop_wave() -> int:
 func _brotato_online_clear_drop_meta(node: Node, reason: String = "") -> void:
 	if node == null or not is_instance_valid(node):
 		return
+	if node.has_meta("bo_shovel_crate_dug"):
+		node.remove_meta("bo_shovel_crate_dug")
 	if node.has_meta("bo_evolution_kind"):
 		node.remove_meta("bo_evolution_kind")
 	if node.has_meta("brotato_online_drop_result"):
@@ -723,7 +725,7 @@ func brotato_online_preroll_drop_for_unit(unit: Node, net_id: String = "", categ
 		prediction_counted = true
 	var result = _brotato_online_serialize_consumable_drop(consumable_data, bool(rolled.get("from_enemy_fruit_effect", false)), forced_box_roll, prediction_counted, unit)
 	result["dig_roll"] = randf()
-	if unit is Enemy and "primal_dread" in ProgressData.active_update_data:
+	if unit is Enemy and _bo_evolution_active():
 		var dlc = ItemService.get_dlc_data_by_id("primal_dread")
 		if dlc != null:
 			var reward = ""
@@ -821,11 +823,16 @@ func spawn_consumables(unit: Unit) -> void:
 
 	# Online clients must not run their own random drop path. Missing metadata means
 	# the Host birth event has not arrived or this source was never authoritative.
-	if drop_result.empty():
+	if drop_result.empty() or unit.has_meta("bo_shovel_crate_dug"):
 		return
 	var consumable_to_spawn = null
-	if "crate_dig_chance" in unit and unit.crate_dig_chance > 0 and not unit.stats.always_drop_consumables and float(drop_result.get("dig_roll", 1.0)) < unit.crate_dig_chance / (1.0 + _items_spawned_this_wave):
+	if "crate_dig_chance" in unit and unit.crate_dig_chance > 0 and not unit.stats.always_drop_consumables and float(drop_result.get("dig_roll", 1.0)) < unit.crate_dig_chance:
 		consumable_to_spawn = ItemService.get_consumable_for_tier(Tier.UNCOMMON)
+		if consumable_to_spawn != null:
+			unit.set_meta("bo_shovel_crate_dug", true)
+			var shovel = unit.get("crate_dig_weapon")
+			if is_instance_valid(shovel):
+				shovel.emit_signal("tracked_value_updated", 1)
 		drop_result = drop_result.duplicate()
 		drop_result["from_enemy_fruit_effect"] = false
 	elif bool(drop_result.get("has_drop", false)):
@@ -1026,24 +1033,25 @@ var _bo_outbox = []
 var _bo_flush_scheduled = false
 var _bo_closed = false
 var _bo_digs = []
-var _bo_layout_scanned = false
+
+# 1.2.0.6 moved dig sites below the other gameplay elements into their own layer.
+func _bo_dig_site_container() -> Node:
+	var container = get_node_or_null("%DigSites")
+	return container if container != null else _gpe_container
 
 func bo_terrain() -> Dictionary:
-	if not is_instance_valid(_gpe_spawner) or not is_instance_valid(_gpe_container):
+	var container = _bo_dig_site_container()
+	if not is_instance_valid(_gpe_spawner) or not is_instance_valid(container):
 		return {}
-	if not _bo_layout_scanned:
-		for child in _gpe_container.get_children():
-			if child is DigSite:
-				_bo_digs.append(child)
-		_bo_layout_scanned = true
 	var rows = []
-	for site in _bo_digs:
-		if is_instance_valid(site):
+	for site in container.get_children():
+		if site is DigSite:
 			rows.append([int(site.position.x), int(site.position.y), stepify(site.get_progress_ratio(), 0.01), site.dug_up])
 	return {"holes": _gpe_spawner.online_hole_layout, "digs": rows}
 
 func bo_apply_terrain(state: Dictionary) -> void:
-	if state.empty() or not is_instance_valid(_gpe_container) or _cleaning_up:
+	var container = _bo_dig_site_container()
+	if state.empty() or not is_instance_valid(container) or not is_instance_valid(_gpe_spawner) or _cleaning_up:
 		return
 	_gpe_spawner.apply_online_hole_layout(str(state.get("holes", "")))
 	var rows = state.get("digs", [])
@@ -1057,7 +1065,7 @@ func bo_apply_terrain(state: Dictionary) -> void:
 		if created:
 			var site = preload("res://entities/gpe/dig_site/dig_site.tscn").instance()
 			site.position = Vector2(row[0], row[1])
-			_gpe_container.add_child(site)
+			container.add_child(site)
 			site.set_physics_process(false)
 			site._area.disconnect("body_entered", site, "_on_body_entered")
 			site._area.disconnect("body_exited", site, "_on_body_exited")
@@ -1073,9 +1081,17 @@ func bo_apply_terrain(state: Dictionary) -> void:
 		site.progress = clamp(float(row[2]), 0.0, 1.0) * site.dig_time
 		site.update()
 
+func _bo_evolution_active() -> bool:
+	if ProgressData.has_method("is_evolution_active"):
+		return bool(ProgressData.call("is_evolution_active"))
+	return "primal_dread" in ProgressData.active_update_data
+
+
 func spawn_evolution_fruit(unit: Unit, args: Entity.DieArgs) -> void:
 	if not _brotato_online_is_online_session_active():
 		.spawn_evolution_fruit(unit, args)
+		return
+	if not _bo_evolution_active():
 		return
 	var roll = _brotato_online_get_valid_drop_meta(unit)
 	if roll.get("special", "") != "evolution":
@@ -1109,6 +1125,8 @@ func spawn_mutation_fruit(unit: Unit) -> void:
 	if not _brotato_online_is_online_session_active():
 		.spawn_mutation_fruit(unit)
 		return
+	if not _bo_evolution_active():
+		return
 	var roll = _brotato_online_get_valid_drop_meta(unit)
 	if roll.get("special", "") == "mutation":
 		_bo_drop(unit, roll, ItemService.get_dlc_data_by_id("primal_dread").mutation_fruit)
@@ -1116,6 +1134,8 @@ func spawn_mutation_fruit(unit: Unit) -> void:
 func spawn_meca_parts(unit: Unit) -> void:
 	if not _brotato_online_is_online_session_active():
 		.spawn_meca_parts(unit)
+		return
+	if not _bo_evolution_active():
 		return
 	var roll = _brotato_online_get_valid_drop_meta(unit)
 	if roll.get("special", "") == "parts":
@@ -1234,6 +1254,8 @@ func _bo_flush() -> void:
 			_bo_outbox.pop_front()
 
 func bo_receive_pickups(msg: Dictionary, sender: int, peer: String) -> void:
+	if not _bo_evolution_active():
+		return
 	if msg.get("action", "") == "evolution_drop":
 		_bo_receive_evolution_drop(msg, sender, peer)
 		return

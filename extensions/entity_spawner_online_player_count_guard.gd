@@ -131,6 +131,40 @@ func init(zone_min_pos: Vector2, zone_max_pos: Vector2, current_wave_data: WaveD
 	_brotato_online_force_run_player_count("entity_spawner_init_after_vanilla")
 
 
+func _restrict_turret_count(player_index: int) -> void:
+	if _brotato_online_is_online_session_active():
+		_bo_rebind_builder_turret(player_index)
+	._restrict_turret_count(player_index)
+
+
+func _bo_rebind_builder_turret(player_index: int) -> void:
+	var structures = RunData.get_player_effect(Keys.structures_hash, player_index)
+	if structures.empty():
+		return
+	var owned_effect = null
+	for item in RunData.get_player_items(player_index):
+		if not Keys.item_builder_turret_n_hash.has(item.my_id_hash):
+			continue
+		for effect in item.effects:
+			if effect is BuilderTurretEffect and effect.tracking_key == item.my_id:
+				if owned_effect != null:
+					return
+				owned_effect = effect
+	if owned_effect == null:
+		return
+	# The save loader builds the item's effect and the structures list separately.
+	# Vanilla unapply() erases by reference. Rebind before it chooses this wave's turret.
+	var kept = false
+	for i in range(structures.size() - 1, -1, -1):
+		var effect = structures[i]
+		if effect is BuilderTurretEffect and Keys.item_builder_turret_n_hash.has(Keys.generate_hash(effect.tracking_key)):
+			if kept:
+				structures.remove(i)
+			else:
+				structures[i] = owned_effect
+				kept = true
+
+
 func spawn_entity_birth(request: SpawnRequest) -> void:
 	if request == null or _brotato_online_should_block_client_spawn_type(request.type):
 		return

@@ -62,6 +62,7 @@ const P2P_JSON_CHUNK_SENDS_PER_FRAME = 1
 # When SteamNetworkingMessages refuses a reliable chunk because the send buffer is
 # full, keep the packet at the head of the queue and retry after a few frames.
 const P2P_JSON_CHUNK_RETRY_DELAY_MSEC = 100
+const P2P_JSON_CHUNK_MAX_RETRY_DELAY_MSEC = 1000
 const P2P_JSON_CHUNK_TTL_MSEC = 15000
 # Latest-state packets are useful only while fresh. They normally bypass the application
 # retry queue entirely; this short TTL is a safety net for oversized/chunked state packets.
@@ -84,8 +85,7 @@ const CLIENT_STALE_MENU_GUARD_MSEC = 10000
 const GAME_START_ACK_TIMEOUT_MSEC = 1200
 const GAME_START_MAX_WAIT_MSEC = 2200
 const GAME_START_READY_TIMEOUT_MSEC = 4500
-# Back off unacknowledged commit resends without ever abandoning a connected peer.
-const GAME_START_RECOVERY_INTERVAL_MSEC = 1000
+# Start recovery after the normal scene-ready window plus the observed round trip.
 const GAME_START_RECOVERY_MAX_INTERVAL_MSEC = 12000
 # A scene that did not finish creating its players can be reloaded at most twice.
 const CLIENT_GAME_SCENE_READY_RECOVERY_MSEC = 8000
@@ -195,6 +195,7 @@ var _pending_received_menu_focus_order = []
 var _online_flow_started = false
 var _online_flow_left_since_msec = 0
 var _host_known_remote_ids = []
+var _client_hello_id = ""
 var _client_hello_retry_active = false
 var _client_resume_assignment_pending = false
 var _client_hello_retry_delay_index = 0
@@ -236,6 +237,7 @@ var _pending_client_game_start_commit = {}
 var _pending_client_game_start_apply_msec = 0
 var _pending_client_game_start_deferred_commit = {}
 var _pending_client_game_start_deferred_call_queued = false
+var _client_game_start_status_requested = 0
 var _client_game_start_prepare_msec = 0
 var _last_client_game_start_commit_id = 0
 var _client_ignore_stale_menu_until_msec = 0
@@ -589,6 +591,7 @@ func _on_transport_peer_disconnected(transport: Node, peer) -> void:
 	var connection = _connection_by_peer_key.get(peer_key, {})
 	if peer_key != "" and peer_key != "__pending_host__" and connection.get("transport", null) == transport and connection.get("peer", null) == peer:
 		_connection_by_peer_key.erase(peer_key)
+		_seen_client_hello_by_steam_id.erase(peer_key)
 		_remove_player_connection(peer_key)
 		_drop_pending_p2p_sends_for_target(peer_key)
 	if not _is_game_host() and transport == _lan_transport and _session_active:
@@ -2813,8 +2816,9 @@ func _handle_run_page_action_sync(from_steam_id: String, message: Dictionary) ->
 	if not message.has("origin_steam_id") or str(message.get("origin_steam_id", "")) == "":
 		message["origin_steam_id"] = from_steam_id
 	var menu_sync_host = _get_menu_sync_manager()
+	var corrected_state = {}
 	if menu_sync_host != null and menu_sync_host.has_method("receive_run_page_action_sync"):
-		var corrected_state = menu_sync_host.receive_run_page_action_sync(from_steam_id, message, _self_steam_id)
+		corrected_state = menu_sync_host.receive_run_page_action_sync(from_steam_id, message, _self_steam_id)
 		if incoming_action_type == "shop_buy":
 			_route_host_shop_buy_result(from_steam_id, message, corrected_state)
 			return
@@ -2822,14 +2826,19 @@ func _handle_run_page_action_sync(from_steam_id: String, message: Dictionary) ->
 			# resolved_item is only an internal Host helper for building state_after.
 			# Do not echo it back, or a tiny action can become a large packet.
 			message.erase("resolved_item")
-			var state_for_action = corrected_state.duplicate(true)
+			var state_for_action = corrected_state.duplicate()
 			var all_states = state_for_action.get("all_player_states", [])
 			if typeof(all_states) == TYPE_ARRAY and not all_states.empty():
 				message["host_states_after"] = all_states
 				state_for_action.erase("all_player_states")
 			message["host_state_after"] = state_for_action
-			message["state_after"] = state_for_action
-	_broadcast_run_page_action_sync(message, "")
+			message.erase("state_after")
+	if incoming_action_type == "shop_items_resync_request":
+		if typeof(corrected_state) == TYPE_DICTIONARY and not corrected_state.empty():
+			_send_p2p_json(from_steam_id, message, true)
+		return
+	var skip_origin = incoming_action_type in ["shop_focus", "upgrade_focus"]
+	_broadcast_run_page_action_sync(message, from_steam_id if skip_origin else "")
 
 
 func _route_host_shop_buy_result(from_steam_id: String, request: Dictionary, result) -> void:
@@ -2874,7 +2883,6 @@ func _route_host_shop_buy_result(from_steam_id: String, request: Dictionary, res
 	var full_sync = result.get("full_sync", {})
 	if typeof(full_sync) == TYPE_DICTIONARY and not full_sync.empty():
 		failure["host_state_after"] = full_sync
-		failure["state_after"] = full_sync
 	_send_p2p_json(from_steam_id, failure, true)
 
 
@@ -2882,7 +2890,7 @@ func _broadcast_run_page_action_sync(message: Dictionary, except_steam_id: Strin
 	if not _is_game_host() or not _session_active:
 		return
 	# Receivers prefer host_state_after. Send the authoritative shelf only once.
-	if message.get("action_type", "") in ["shop_reroll", "shop_dismantle"] and message.has("host_state_after"):
+	if message.has("host_state_after") and message.has("state_after"):
 		message = message.duplicate()
 		message.erase("state_after")
 	if message.has("host_states_after") and not message.host_states_after.empty() and not str(message.get("action_type", "")).begins_with("shop_"):
@@ -2986,7 +2994,7 @@ func _reset_transient_online_state_for_new_session(reason: String = "") -> void:
 
 
 func _annotate_online_session_message(message: Dictionary) -> Dictionary:
-	var wire = message.duplicate(true)
+	var wire = message.duplicate()
 	var wire_session_id = _get_wire_session_id()
 	if wire_session_id != "":
 		wire["session_lobby_id"] = wire_session_id
@@ -3389,6 +3397,7 @@ func _send_client_hello_to_host() -> void:
 	_send_p2p_json(owner_id, {
 		"msg_type": "hello",
 		"role": "client",
+		"hello_id": _client_hello_id,
 		"steam_id": _self_steam_id,
 		"mod": "six666-BrotatoOnline",
 		"mod_version": NETWORK_PROTOCOL_VERSION,
@@ -3401,6 +3410,9 @@ func _send_client_hello_to_host() -> void:
 func _start_client_hello_retry() -> void:
 	if not _session_active or _is_game_host():
 		return
+	if _client_hello_retry_active:
+		return
+	_client_hello_id = str(OS.get_unix_time()) + ":" + str(OS.get_ticks_usec())
 	_client_hello_retry_active = true
 	_client_hello_retry_delay_index = 0
 	_client_hello_next_retry_msec = OS.get_ticks_msec() + int(CLIENT_HELLO_RETRY_DELAYS_MSEC[0])
@@ -3836,6 +3848,7 @@ func _handle_p2p_message(from_steam_id: String, message: Dictionary) -> void:
 		# Validate here too for callers that bypass _handle_raw_p2p_packet.
 		if _should_drop_p2p_message_for_session(from_steam_id, message):
 			return
+		_receive_game_start_heartbeat(from_steam_id, message)
 		var heartbeat = get_parent().get_node_or_null("BrotatoOnlineNetworkHeartbeat")
 		if heartbeat != null:
 			heartbeat.receive_heartbeat(from_steam_id, message)
@@ -3904,8 +3917,17 @@ func _handle_p2p_message(from_steam_id: String, message: Dictionary) -> void:
 		var send_setup_usec = 0
 		var send_selection_usec = 0
 		var broadcast_usec = 0
-		var first_hello = not _seen_client_hello_by_steam_id.has(from_steam_id)
-		_seen_client_hello_by_steam_id[from_steam_id] = true
+		var hello_id = str(message.get("hello_id", ""))
+		var first_hello = not _seen_client_hello_by_steam_id.has(from_steam_id) or (hello_id != "" and _seen_client_hello_by_steam_id[from_steam_id] != hello_id)
+		_seen_client_hello_by_steam_id[from_steam_id] = hello_id
+		var connection = _connection_by_peer_key.get(from_steam_id, {})
+		var recovering = connection.erase("phase_recovery_pending")
+		var now = OS.get_ticks_msec()
+		# A peer still asking after the grace period may have lost an accepted setup on disconnect.
+		var retry_setup = not first_hello and now - int(connection.get("last_hello_setup_msec", now)) >= GAME_START_RECOVERY_MAX_INTERVAL_MSEC
+		if retry_setup and _has_pending_p2p_send_for_target_channel(from_steam_id, P2P_CHANNEL_MENU):
+			connection["last_hello_setup_msec"] = now
+			retry_setup = false
 		# Old clients do not carry this field. Treat absence as an explicit lack of
 		# player-list protocol support so Host UI can distinguish it from ping timeout.
 		_player_list_enabled_by_peer_key[from_steam_id] = bool(message.get(FEATURE_PLAYER_LIST_KEY, false))
@@ -3918,7 +3940,10 @@ func _handle_p2p_message(from_steam_id: String, message: Dictionary) -> void:
 		stage_start_usec = OS.get_ticks_usec()
 		if first_hello and _is_game_host() and _is_in_game_scene() and menu_sync_for_capability != null:
 			menu_sync_for_capability.refresh_progression_for_join()
-		if first_hello or _is_in_official_coop_resume_scene() or _is_in_game_scene() or _is_in_shop_scene():
+		# Legacy hello packets have no attempt ID to distinguish a new bootstrap from a retry.
+		var refresh_setup = first_hello or recovering or client_content_changed or retry_setup
+		if refresh_setup or (hello_id == "" and (_is_in_official_coop_resume_scene() or _is_in_game_scene() or _is_in_shop_scene())):
+			connection["last_hello_setup_msec"] = now
 			_mark_full_item_list_scene_sync_required(from_steam_id, "hello")
 		mark_sync_usec = OS.get_ticks_usec() - stage_start_usec
 		if first_hello:
@@ -3943,7 +3968,7 @@ func _handle_p2p_message(from_steam_id: String, message: Dictionary) -> void:
 					menu_sync_for_capability.apply_host_dlc_gate_now()
 			dlc_gate_usec = OS.get_ticks_usec() - stage_start_usec
 			stage_start_usec = OS.get_ticks_usec()
-			_send_host_phase_setup_to_client(from_steam_id, first_hello or client_content_changed)
+			_send_host_phase_setup_to_client(from_steam_id, refresh_setup)
 			send_setup_usec = OS.get_ticks_usec() - stage_start_usec
 			stage_start_usec = OS.get_ticks_usec()
 			_send_selection_state_to_client(from_steam_id, first_hello or client_content_changed)
@@ -4280,6 +4305,7 @@ func _handle_battle_entity_resync_request(from_steam_id: String, message: Dictio
 
 
 func _reset_game_start_sync_state() -> void:
+	_client_game_start_status_requested = 0
 	_host_unconfirmed_game_start_by_peer.clear()
 	_host_game_start_recovery_sent_msec.clear()
 	_host_game_start_recovery_attempts_by_peer.clear()
@@ -5798,9 +5824,8 @@ func _handle_client_game_scene_ready(from_steam_id: String, message: Dictionary)
 	_host_unconfirmed_game_start_by_peer.erase(from_steam_id)
 	_host_game_start_recovery_sent_msec.erase(from_steam_id)
 	_host_game_start_recovery_attempts_by_peer.erase(from_steam_id)
-	if start_id == int(_pending_host_game_start.get("start_id", -1)):
-		_host_game_start_ready_by_steam_id[from_steam_id] = message.duplicate(true)
-	elif start_id == _host_current_battle_start_id:
+	_host_game_start_ready_by_steam_id[from_steam_id] = start_id
+	if start_id != int(_pending_host_game_start.get("start_id", -1)) and start_id == _host_current_battle_start_id:
 		# The host may already be fighting after its scene-ready timeout. Late clients
 		# need existing birth-only enemies too, not just future spawn events.
 		_host_pending_battle_catchup_by_peer[from_steam_id] = {
@@ -5808,6 +5833,50 @@ func _handle_client_game_scene_ready(from_steam_id: String, message: Dictionary)
 			"reliable_queued": false,
 			"next_retry_msec": 0
 		}
+
+
+func _add_game_start_heartbeat(peer: String, heartbeat: Dictionary) -> void:
+	if _is_game_host():
+		if _host_unconfirmed_game_start_by_peer.has(peer):
+			heartbeat["check_game_start"] = _host_unconfirmed_game_start_by_peer[peer].start_id
+	elif _client_game_start_status_requested > 0 and _client_game_start_status_requested == _client_expected_battle_start_id:
+		var start_id = _client_game_start_status_requested
+		if _sent_client_game_scene_ready_start_id == start_id and _client_active_battle_start_id == start_id and _is_in_game_scene():
+			heartbeat["ready_game_start"] = start_id
+		elif int(_client_game_start_commit_for_scene_recovery.get("start_id", 0)) == start_id:
+			heartbeat["loading_game_start"] = start_id
+		_client_game_start_status_requested = 0
+
+
+func _receive_game_start_heartbeat(peer: String, heartbeat: Dictionary) -> void:
+	if not _is_game_host():
+		if peer == _get_game_host_steam_id():
+			_client_game_start_status_requested = int(heartbeat.get("check_game_start", 0))
+		return
+	var connection = _connection_by_peer_key.get(peer, {})
+	if connection.empty() or not _seen_client_hello_by_steam_id.has(peer):
+		return
+	var pending_id = int(_host_unconfirmed_game_start_by_peer.get(peer, {}).get("start_id", 0))
+	var ready = pending_id > 0 and int(heartbeat.get("ready_game_start", 0)) == pending_id
+	var loading = pending_id > 0 and int(heartbeat.get("loading_game_start", 0)) == pending_id
+	if ready:
+		_handle_client_game_scene_ready(peer, {"start_id": pending_id})
+	elif loading:
+		_host_game_start_recovery_sent_msec[peer] = OS.get_ticks_msec()
+	if connection.erase("phase_recovery_pending") and not (loading or ready):
+		_mark_full_item_list_scene_sync_required(peer, "session_recovery")
+		_send_host_phase_setup_to_client(peer, true)
+		_send_selection_state_to_client(peer, true)
+
+
+func _send_host_game_start_commit(peer: String, commit: Dictionary) -> bool:
+	var accepted = _send_p2p_json(peer, commit, true)
+	# A queued commit has not reached the transport. Start its grace period after the queue drains.
+	var queued = accepted and _has_pending_p2p_send_for_target_channel(peer, P2P_CHANNEL_MENU)
+	_host_game_start_recovery_sent_msec[peer] = -1 if queued else OS.get_ticks_msec()
+	if accepted and bool(commit.get("run_config", {}).get("full_item_list_for_scene_sync", false)):
+		_clear_full_item_list_scene_sync_requirement_for_client(peer)
+	return accepted
 
 
 func _poll_host_game_start_recovery() -> void:
@@ -5825,17 +5894,22 @@ func _poll_host_game_start_recovery() -> void:
 			_host_game_start_recovery_sent_msec.erase(peer)
 			_host_game_start_recovery_attempts_by_peer.erase(peer)
 			continue
-		if not _connection_by_peer_key.has(peer):
+		if not _connection_by_peer_key.has(peer) or _connection_by_peer_key[peer].has("phase_recovery_pending"):
+			continue
+		var sent_msec = int(_host_game_start_recovery_sent_msec.get(peer, 0))
+		if sent_msec < 0:
+			if not _has_pending_p2p_send_for_target_channel(peer, P2P_CHANNEL_MENU):
+				_host_game_start_recovery_sent_msec[peer] = now
 			continue
 		var attempts = int(_host_game_start_recovery_attempts_by_peer.get(peer, 0))
-		var interval = int(min(GAME_START_RECOVERY_MAX_INTERVAL_MSEC, GAME_START_RECOVERY_INTERVAL_MSEC * pow(2.0, float(min(attempts, 4)))))
-		if now - int(_host_game_start_recovery_sent_msec.get(peer, 0)) < interval:
+		var grace = GAME_START_READY_TIMEOUT_MSEC + max(0, int(commit.get("rtt_msec", 0)))
+		var interval = int(min(GAME_START_RECOVERY_MAX_INTERVAL_MSEC, grace * pow(2.0, float(attempts))))
+		if now - sent_msec < interval:
 			continue
 		# Do not enqueue another large start config while a menu command is queued.
 		if _has_pending_p2p_send_for_target_channel(peer, _get_p2p_channel_for_message_type("game_start_commit")):
 			continue
-		_host_game_start_recovery_sent_msec[peer] = now
-		if _send_p2p_json(peer, commit, true):
+		if _send_host_game_start_commit(peer, commit):
 			_host_game_start_recovery_attempts_by_peer[peer] = min(attempts + 1, 4)
 	if pending_id > 0 or _is_host_retry_battle_send_warmup_blocked():
 		return
@@ -5932,14 +6006,15 @@ func _commit_host_game_start(reason: String) -> void:
 		_pending_host_game_start["run_config"] = _prepare_retry_wave_run_config_for_commit()
 		_pending_host_game_start["difficulty"] = _get_current_difficulty_value()
 
-	var run_config = _pending_host_game_start.get("run_config", {})
+	# Keep one immutable recovery snapshot shared by all per-peer commit envelopes.
+	var run_config = _pending_host_game_start.get("run_config", {}).duplicate(true)
 	var remote_ids = _pending_host_game_start.get("remote_ids", [])
 	if typeof(remote_ids) != TYPE_ARRAY:
 		remote_ids = []
 
 	for id_value in remote_ids:
 		var steam_id = str(id_value)
-		if steam_id == "" or steam_id == _self_steam_id:
+		if steam_id == "" or steam_id == _self_steam_id or _host_unconfirmed_game_start_by_peer.has(steam_id):
 			continue
 		var client_enter_msec = 0
 		var offset_est = 0.0
@@ -5972,12 +6047,9 @@ func _commit_host_game_start(reason: String) -> void:
 			"offset_est_msec": offset_est,
 			"reason": reason
 		}
-		_host_unconfirmed_game_start_by_peer[steam_id] = commit.duplicate(true)
-		_host_game_start_recovery_sent_msec[steam_id] = now
+		_host_unconfirmed_game_start_by_peer[steam_id] = commit
 		_host_game_start_recovery_attempts_by_peer[steam_id] = 0
-		var commit_send_ok = _send_p2p_json(steam_id, commit, true)
-		if commit_send_ok and bool(run_config.get("full_item_list_for_scene_sync", false)):
-			_clear_full_item_list_scene_sync_requirement_for_client(steam_id)
+		_send_host_game_start_commit(steam_id, commit)
 
 
 
@@ -6198,7 +6270,6 @@ func _execute_pending_host_game_start() -> void:
 	_notify_menu_sync_game_start_guard(start_id, "host_execute:" + start_kind)
 	_pending_host_game_start = {}
 	_host_game_start_ack_by_steam_id.clear()
-	_host_game_start_ready_by_steam_id.clear()
 	_lock_online_run_slots("host_game_start_execute:" + start_kind)
 	_sync_slot_manager_lock_flag()
 	_last_battle_snapshot_send_msec = 0
@@ -6695,6 +6766,8 @@ func _compact_host_motion_entities(snapshot: Dictionary) -> Array:
 		# Optional trailing field: older clients keep reading the first 15 values.
 		if category == "boss" and entity.has("move_locked"):
 			row.append(1 if bool(entity.get("move_locked")) else 0)
+		elif category == "pet" and entity.has("fruits_eaten"):
+			row.append(int(entity.fruits_eaten))
 		result.append(row)
 	return result
 
@@ -6923,6 +6996,8 @@ func _expand_compact_battle_snapshot(message: Dictionary) -> Dictionary:
 			# The first 15 fields are unchanged; old Host rows have no lock state.
 			if category == "boss" and row.size() >= 16:
 				entity_state["move_locked"] = int(row[15]) != 0
+			elif category == "pet" and row.size() >= 16:
+				entity_state["fruits_eaten"] = int(row[15])
 			expanded["entities"].append(entity_state)
 
 	var packed_births = message.get("b", [])
@@ -7308,7 +7383,24 @@ func _send_host_phase_setup_to_client(steam_id: String, force: bool = false) -> 
 	if menu_sync == null or not menu_sync.has_method("get_current_menu_screen"):
 		return
 
+	var connection = _connection_by_peer_key.get(steam_id, {})
+	if connection.empty() and _session_remote_peer_keys.has(steam_id):
+		return
+	if connection.has("phase_recovery_pending"):
+		if OS.get_ticks_msec() - int(connection.phase_recovery_pending) < GAME_START_RECOVERY_MAX_INTERVAL_MSEC:
+			return
+		# An older or one-way connection may never deliver a heartbeat before it needs our setup.
+		connection.erase("phase_recovery_pending")
+		_mark_full_item_list_scene_sync_required(steam_id, "session_recovery")
+		force = true
 	var screen = str(menu_sync.get_current_menu_screen())
+	# A retry may still have the previous battle scene on screen until commit execution.
+	if screen == "game" and not _pending_host_game_start.empty():
+		return
+	if screen == "game" and not force and not _should_force_full_item_list_for_scene_sync_to_client(steam_id):
+		var start_id = _host_current_battle_start_id
+		if start_id > 0 and (int(_host_unconfirmed_game_start_by_peer.get(steam_id, {}).get("start_id", 0)) == start_id or int(_host_game_start_ready_by_steam_id.get(steam_id, 0)) == start_id):
+			return
 	if screen == "shop" and _is_in_official_coop_resume_scene() and not _official_continue_players_ready():
 		# Official CoopResume has not collected all saved-run players yet. Do not send
 		# clients to CoopShop before the Host's vanilla Continue flow advances.
@@ -7383,6 +7475,7 @@ func _get_stable_scene_run_config(config) -> Dictionary:
 		"current_wave": int(config.get("current_wave", 0)),
 		"zone_selected": int(config.get("zone_selected", 0)),
 		"zone_is_random": bool(config.get("zone_is_random", false)),
+		"active_dlc_stats": config.get("active_dlc_stats", null),
 		"constant_projectile": int(config.get("constant_projectile", 0)),
 		"nb_of_waves": int(config.get("nb_of_waves", 20)),
 		"elites_spawn": config.get("elites_spawn", []),
@@ -7394,7 +7487,7 @@ func _get_stable_scene_run_config(config) -> Dictionary:
 
 
 func _get_menu_scene_state_stable_key(state: Dictionary) -> String:
-	var stable = state.duplicate(true)
+	var stable = state.duplicate()
 	stable.erase("availability")
 	stable.erase("selection_state")
 	if stable.has("run_config"):
@@ -7468,7 +7561,9 @@ func _send_host_scene_transition_to_client(steam_id: String, force: bool = false
 		state["run_config"] = key_run_config
 	state.erase("availability")
 	var key = _get_menu_scene_state_stable_key(state)
-	if not force and not force_full_item_list and str(_sent_scene_transition_key_by_steam_id.get(steam_id, "")) == key:
+	if _is_in_official_coop_resume_scene():
+		key += ":resume:" + str(_current_scene_instance_id())
+	if not force and not _full_item_list_scene_sync_required_by_steam_id.has(steam_id) and str(_sent_scene_transition_key_by_steam_id.get(steam_id, "")) == key:
 		return
 
 	var full_payload_cache_key = screen + "|" + key + "|full_items=" + str(force_full_item_list)
@@ -7656,13 +7751,15 @@ func _send_p2p_json(target_steam_id: String, message: Dictionary, reliable: bool
 	if target_steam_id == "" or target_steam_id == "0":
 		return false
 
-	if not _connection_by_peer_key.has(target_steam_id) and not _ensure_steam_ready():
+	if not _connection_by_peer_key.has(target_steam_id) and (_session_remote_peer_keys.has(target_steam_id) or not _ensure_steam_ready()):
 		return false
 
 	_prepare_steam_messages_session_with_peer(target_steam_id, "send")
 
 	var wire_message = _annotate_online_session_message(message)
 	var msg_type = str(wire_message.get("msg_type", ""))
+	if msg_type == "heartbeat":
+		_add_game_start_heartbeat(target_steam_id, wire_message)
 	var payload = to_json(wire_message).to_utf8()
 	var latest_state = _is_latest_state_p2p_message(wire_message)
 	# Continuous state must never join Steam's reliable backlog. Input/snapshot/state
@@ -7771,7 +7868,7 @@ func _get_p2p_send_queue_coalesce_key(target_steam_id: String, message: Dictiona
 	if msg_type != "run_page_action_sync":
 		return ""
 	var action_type = str(message.get("action_type", ""))
-	if action_type != "shop_focus" and action_type != "upgrade_focus" and action_type != "shop_reroll":
+	if action_type != "shop_focus" and action_type != "upgrade_focus":
 		return ""
 	var origin = str(message.get("origin_steam_id", ""))
 	if origin == "":
@@ -7861,7 +7958,7 @@ func _queue_p2p_json_chunks(target_steam_id: String, payload: PoolByteArray, msg
 	for chunk_index in range(chunk_count):
 		var start = chunk_index * chunk_raw_bytes
 		var length = min(chunk_raw_bytes, payload.size() - start)
-		var raw_chunk = _slice_pool_byte_array(payload, start, length)
+		var raw_chunk = payload.subarray(start, start + length - 1)
 		var chunk_message = {
 			"msg_type": "p2p_json_chunk",
 			"chunk_id": chunk_id,
@@ -7997,23 +8094,14 @@ func _poll_pending_p2p_chunk_sends() -> void:
 			queued["retry_count"] = retry_count
 			queued["last_result"] = result
 			queued["last_result_name"] = result_name
-			queued["next_send_msec"] = now + P2P_JSON_CHUNK_RETRY_DELAY_MSEC
+			var delay_msec = P2P_JSON_CHUNK_RETRY_DELAY_MSEC << int(min(retry_count - 1, 4))
+			queued["next_send_msec"] = now + int(min(delay_msec, P2P_JSON_CHUNK_MAX_RETRY_DELAY_MSEC))
 			_pending_p2p_chunk_sends.insert(queue_index, queued)
 			# Keep trying another peer/channel this frame instead of turning one
 			# congested connection into a global queue barrier.
 			continue
 		sent += 1
 	_bo_net_diag_cost("poll_pending_chunk_send_loop", poll_start_usec, "sent=" + str(sent) + " attempts=" + str(attempts) + " pending=" + str(_pending_p2p_chunk_sends.size()) + " head_age_ms=" + str(head_age))
-
-func _slice_pool_byte_array(bytes: PoolByteArray, start: int, length: int) -> PoolByteArray:
-	var out = PoolByteArray()
-	if length <= 0:
-		return out
-	var end = min(bytes.size(), start + length)
-	for i in range(start, end):
-		out.append(bytes[i])
-	return out
-
 
 func _receive_p2p_json_chunk(from_steam_id: String, message: Dictionary) -> Dictionary:
 	var message_lobby_id = _get_message_lobby_id(message)
@@ -8060,8 +8148,7 @@ func _receive_p2p_json_chunk(from_steam_id: String, message: Dictionary) -> Dict
 		var part = chunks[i]
 		if typeof(part) != TYPE_RAW_ARRAY:
 			return {}
-		for j in range(part.size()):
-			full_payload.append(part[j])
+		full_payload.append_array(part)
 	_incoming_p2p_chunks.erase(key)
 	var original_bytes = int(entry.get("original_bytes", 0))
 	if original_bytes > 0 and full_payload.size() != original_bytes:
@@ -8215,37 +8302,14 @@ func _on_network_messages_session_failed(remote_steam_id = 0, session_error = 0,
 	if _is_game_host():
 		if _member_list_has_steam_id(steam_id):
 			_remember_host_remote_id(steam_id)
-			_schedule_host_phase_resend_after_session_recovery(steam_id)
+			var connection = _connection_by_peer_key.get(steam_id, {})
+			if not connection.empty() and connection.get("transport") == _steam_transport and not connection.has("phase_recovery_pending"):
+				connection["phase_recovery_pending"] = OS.get_ticks_msec()
 	else:
 		var host_id = _get_game_host_steam_id()
 		if host_id != "" and steam_id == host_id:
 			_start_client_hello_retry()
 			call_deferred("_send_client_hello_to_host")
-
-
-func _schedule_host_phase_resend_after_session_recovery(steam_id: String) -> void:
-	if steam_id == "" or steam_id == "0":
-		return
-	call_deferred("_resend_host_phase_after_session_recovery", steam_id)
-	var tree = get_tree()
-	if tree == null:
-		return
-	var timer_a = tree.create_timer(0.35)
-	timer_a.connect("timeout", self, "_resend_host_phase_after_session_recovery", [steam_id])
-	var timer_b = tree.create_timer(1.25)
-	timer_b.connect("timeout", self, "_resend_host_phase_after_session_recovery", [steam_id])
-
-
-func _resend_host_phase_after_session_recovery(steam_id: String) -> void:
-	if not _is_game_host() or not _session_active:
-		return
-	if steam_id == "" or steam_id == _self_steam_id:
-		return
-	if not _member_list_has_steam_id(steam_id):
-		return
-	_prepare_steam_messages_session_with_peer(steam_id, "session_recovery_resend")
-	_send_host_phase_setup_to_client(steam_id, true)
-	_send_selection_state_to_client(steam_id, true)
 
 
 func _poll_end_run_intercept() -> void:

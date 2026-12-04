@@ -4,7 +4,7 @@
 
 > Remote and LAN multiplayer support for *Brotato*, using a host-led hybrid synchronization model.
 
-![Brotato](https://img.shields.io/badge/Brotato-1.2.0.1-6c5ce7)
+![Brotato](https://img.shields.io/badge/Brotato-1.2.0.6-6c5ce7)
 ![ModLoader](https://img.shields.io/badge/ModLoader-6.3.0-0984e3)
 ![Players](https://img.shields.io/badge/Players-1--4-00b894)
 ![License](https://img.shields.io/badge/License-GPL--3.0-f39c12)
